@@ -8,6 +8,8 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { setDefaultResultOrder } from 'node:dns';
+import * as tls from 'node:tls';
+const { setDefaultCACertificates, getCACertificates } = tls; // קיימים רק בגרסאות Node חדשות
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -19,9 +21,14 @@ import { pipeline } from 'node:stream/promises';
 const GB = 1024 ** 3;
 const KEEP_FREE = 500 * 1024 ** 2;   // להשאיר לפחות 500MB פנויים בנגן
 const POLL_MS = 3000;                // כל כמה זמן לבדוק אם הנגן חובר (בדיקה מהירה)
-const SITE = 'https://xnet2.github.io/VOD/';
+// האתר עבר לכתובת xnet2.co.il; הכתובת הישנה נשארת גיבוי. SITE = זו שענתה בפעם האחרונה (לתמונות של המקורות)
+const SITES = ['https://xnet2.co.il/VOD/', 'https://xnet2.github.io/VOD/'];
+let SITE = SITES[0];
 
 setDefaultResultOrder('ipv4first'); // דרך נטפרי חלק מהאתרים לא עונים ב-IPv6
+// Node סומך רק על רשימת התעודות שלו. מאחורי סינון שבודק HTTPS (נטפרי) החיבור נכשל ("fetch failed"),
+// אלא אם מוסיפים גם את התעודות של Windows — שם מותקנת התעודה של הסינון
+try { if (setDefaultCACertificates && getCACertificates) setDefaultCACertificates([...new Set([...getCACertificates('default'), ...getCACertificates('system')])]); } catch {}
 
 const here = dirname(fileURLToPath(import.meta.url));
 const HOME = join(process.env.LOCALAPPDATA || here, 'VODOS-M36');
@@ -131,14 +138,21 @@ async function getText(url) {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return await res.text();
     } catch (e) {
-      if (i === 3) throw new Error(new URL(url).hostname + ': ' + e.message);
+      // "fetch failed" לבד לא אומר כלום — הסיבה האמיתית (תעודה, DNS, חסימה) נמצאת ב-cause
+      const why = e.cause ? ` (${e.cause.code || e.cause.message})` : '';
+      if (i === 3) throw new Error(new URL(url).hostname + ': ' + e.message + why);
       await new Promise(r => setTimeout(r, 3000 * i));
     }
   }
 }
 
 async function loadConfig() {
-  const code = await getText(SITE + 'config.js');
+  let code, err;
+  for (const site of SITES) {
+    try { code = await getText(site + 'config.js'); SITE = site; break; }
+    catch (e) { err = e; log('האתר לא ענה:', e.message); }
+  }
+  if (code == null) throw err;
   const window = {};
   new Function('window', code)(window);
   return window.VOD_CONFIG || {};
