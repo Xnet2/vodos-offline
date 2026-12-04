@@ -322,12 +322,15 @@ async function remoteSize(url) {
 }
 
 // st — מה שנקרא מהנגן: have (כל הקבצים), sizes (הסרטונים והגודל שלהם), free
-async function update(st, KEEP) {
+// days — "סרטונים מה-X ימים האחרונים": רק סרטונים שעלו בימים האלה (כל השאר נמחק מהנגן, חוץ מ"אהבתי"). 0 = בלי הגבלה
+async function update(st, KEEP, days) {
   clearTmp();
   status('בודק מה חדש…', 'קורא את רשימת הסרטונים' + KEEP);
   const cfg = await loadConfig();
   const liked = likedNames(), sizes = st.sizes || {}, onDevice = new Set(st.have || []);
-  const all = (await loadVideos(cfg)).filter(v => !watched.has(nameOf(v)) && !liked.has(nameOf(v)) && (failed.get(v.videoUrl) || 0) <= Date.now());
+  const since = days > 0 ? Date.now() - days * 86400e3 : 0;
+  const all = (await loadVideos(cfg)).filter(v => !watched.has(nameOf(v)) && !liked.has(nameOf(v)) && (failed.get(v.videoUrl) || 0) <= Date.now()
+    && (!since || (Date.parse(v.timestamp) || 0) >= since));
   // "אהבתי" שבנגן נשארים תמיד, ולא נספרים בנפח
   const keepLiked = likes.filter(v => onDevice.has(v.f));
   // המקום של כל הסרטונים שבנגן (חוץ מ"אהבתי") מתפנה — וכל סרטון שנבחר נספר, גם אם הוא כבר שם
@@ -349,7 +352,7 @@ async function update(st, KEEP) {
   }
   if (stopRequested) return;
   const toGet = picked.filter(v => !v.have);
-  log(`עדכון: ${picked.length} סרטונים (${(used / GB).toFixed(2)}GB מתוך ${settings.deviceGB}GB), ${toGet.length} חדשים להוריד, ועוד ${keepLiked.length} אהבתי`);
+  log(`עדכון${days ? ` (${days} ימים אחרונים)` : ''}: ${picked.length} סרטונים (${(used / GB).toFixed(2)}GB מתוך ${settings.deviceGB}GB), ${toGet.length} חדשים להוריד, ועוד ${keepLiked.length} אהבתי`);
 
   // תמונה לכל מקור (קטנות — מורידים לפני ההעתקה)
   const sources = {};
@@ -414,13 +417,13 @@ async function update(st, KEEP) {
   const copied = out.filter(o => o.file && o.ok && /\.(mp4|mov|m4v|webm)$/.test(o.file)).length;
   const bad = toGet.length - copied;
   log(`הועתקו ${copied} סרטונים חדשים` + (bad > 0 ? `, ${bad} לא הצליחו` : ''));
-  ui.last = { at: new Date().toISOString(), copied, videos: picked.length + keepLiked.length };
+  ui.last = { at: new Date().toISOString(), copied, videos: picked.length + keepLiked.length, days: days || 0 };
   saveJSON('last.json', ui.last);
   Object.assign(ui, { title: 'הנגן מעודכן ✓', text: (copied ? `נוספו ${copied} סרטונים חדשים` : 'אין סרטונים חדשים') + ` · ${picked.length + keepLiked.length} בנגן`, error: false, done: 0, total: 0 });
 }
 
 
-async function syncDevice(dev) {
+async function syncDevice(dev, days = 0) {
   const KEEP = ' · אל תנתקו את הנגן';
   stopRequested = false;
   session = Date.now().toString(36); // מזהה החיבור — נשלח בכל הודעה; עצירה בנגן נכתבת כ-stop-<מזהה>.txt
@@ -452,7 +455,7 @@ async function syncDevice(dev) {
     // עצירה נבדקת: עכשיו, כל 5 שניות בזמן הבחירה, ולפני כל קובץ בהעתקה (ב-mtp.ps1)
     if (await checkStop()) { stoppedMsg(); return; }
     stopTimer = setInterval(checkStop, 5000);
-    await update(st, KEEP);
+    await update(st, KEEP, days);
     if (stopRequested) stoppedMsg();
   } catch (e) {
     log('שגיאה בעדכון:', e.message);
@@ -486,8 +489,10 @@ function startServer() {
       res.writeHead(204); return res.end();
     }
     // "התחל עדכון" בחלון — רק אז ניגשים לנגן (עד אז לא נכתב אליו כלום)
+    // ?days=3 — רק סרטונים מהימים האחרונים
     if (req.method === 'POST' && req.url.startsWith('/start')) {
-      if (ui.connected && !ui.busy) { startNow = true; log('התחלת עדכון מהחלון במחשב'); wake(); }
+      const days = Math.max(0, Math.min(365, parseInt(new URL(req.url, 'http://x').searchParams.get('days'), 10) || 0));
+      if (ui.connected && !ui.busy) { startNow = { days }; log('התחלת עדכון מהחלון במחשב' + (days ? ` (${days} ימים אחרונים)` : '')); wake(); }
       res.writeHead(204); return res.end();
     }
     if (req.url === '/status') {
@@ -495,6 +500,11 @@ function startServer() {
       return res.end(JSON.stringify({
         ...ui, stopping: stopRequested, settings, likes: likes.length, watched: watched.size,
       }));
+    }
+    // הלוגו המונפש של xnet2 (בראש החלון, מקשר לאתר)
+    if (req.url === '/logo.gif') {
+      try { res.writeHead(200, { 'Content-Type': 'image/gif', 'Cache-Control': 'max-age=86400' }); return res.end(readFileSync(join(here, 'logo.gif'))); }
+      catch { res.writeHead(404); return res.end(); }
     }
     if (req.url === '/' || req.url.startsWith('/?')) {
       try { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(readFileSync(page)); }
@@ -540,7 +550,7 @@ async function main() {
       openWindow();
     }
     wasConnected = !!dev;
-    if (dev && startNow) { startNow = false; await syncDevice(dev); continue; }
+    if (dev && startNow) { const { days } = startNow; startNow = false; await syncDevice(dev, days); continue; }
     if (!dev) startNow = false;
     await new Promise(r => { wake = r; setTimeout(r, POLL_MS); });
   }

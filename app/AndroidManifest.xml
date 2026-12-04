@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="il.vodos.offline" android:versionCode="13" android:versionName="2.2">
+    package="il.vodos.offline" android:versionCode="14" android:versionName="2.3">
   <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="25" />
   <!-- כדי שהמעקב אחרי חיבור למחשב יישאר מתוזמן גם אחרי הפעלה מחדש -->
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />

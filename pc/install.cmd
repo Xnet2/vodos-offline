@@ -15,6 +15,7 @@ if not exist "%SRC%sync.mjs" (
   curl.exe -sfL -o "%TEMP%\VODOS-PC\sync.mjs" https://raw.githubusercontent.com/Xnet2/vodos-offline/main/pc/sync.mjs
   curl.exe -sfL -o "%TEMP%\VODOS-PC\mtp.ps1" https://raw.githubusercontent.com/Xnet2/vodos-offline/main/pc/mtp.ps1
   curl.exe -sfL -o "%TEMP%\VODOS-PC\status.html" https://raw.githubusercontent.com/Xnet2/vodos-offline/main/pc/status.html
+  curl.exe -sfL -o "%TEMP%\VODOS-PC\logo.gif" https://raw.githubusercontent.com/Xnet2/vodos-offline/main/pc/logo.gif
 )
 if not exist "%SRC%sync.mjs" (
   echo.
@@ -26,6 +27,7 @@ if not exist "%SRC%sync.mjs" (
 copy /y "%SRC%sync.mjs" "%DEST%\" >nul || (echo לא הצלחתי להעתיק את sync.mjs & pause & exit /b 1)
 copy /y "%SRC%mtp.ps1" "%DEST%\" >nul || (echo לא הצלחתי להעתיק את mtp.ps1 & pause & exit /b 1)
 copy /y "%SRC%status.html" "%DEST%\" >nul 2>&1
+copy /y "%SRC%logo.gif" "%DEST%\" >nul 2>&1
 for /f "delims=" %%n in ('where node 2^>nul') do set "NODE=%%n" & goto found
 rem אין Node.js — מתקינים אותו (התוכנה כתובה ב-Node)
 echo מתקין Node.js...
