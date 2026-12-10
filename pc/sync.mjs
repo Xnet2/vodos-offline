@@ -450,6 +450,8 @@ async function syncDevice(dev, days = 0) {
     if (st && st.timeout) throw new Error('קריאה מהנגן נתקעה');
     Object.assign(ui, { storage: st.storage || '', free: st.free || 0 });
     if (st.hasIndex && st.storage !== storagePref) { storagePref = st.storage; saveJSON('storage2.json', { name: storagePref }); log('אחסון בנגן:', storagePref); }
+    // השם השמור כבר לא קיים (הכרטיס מופיע בשם אחר) — עוברים לחדש; נשמר לקובץ רק אחרי שהעדכון הצליח
+    else if (storagePref && st.storage && st.storage !== storagePref) { log(`הכרטיס "${storagePref}" לא נמצא, עוברים ל-"${st.storage}"`); storagePref = st.storage; }
     if (st && st.state) applyState(st.state);
     log(`אחסון: ${st.storage}, פנוי ${((st.free || 0) / GB).toFixed(1)}GB`);
     // עצירה נבדקת: עכשיו, כל 5 שניות בזמן הבחירה, ולפני כל קובץ בהעתקה (ב-mtp.ps1)
@@ -457,6 +459,7 @@ async function syncDevice(dev, days = 0) {
     stopTimer = setInterval(checkStop, 5000);
     await update(st, KEEP, days);
     if (stopRequested) stoppedMsg();
+    else if (storagePref) saveJSON('storage2.json', { name: storagePref });
   } catch (e) {
     log('שגיאה בעדכון:', e.message);
     // בלי אינטרנט אי אפשר לעדכן (המחשב לא שומר סרטונים מראש)
@@ -464,6 +467,8 @@ async function syncDevice(dev, days = 0) {
     // Windows לא מצליח לכתוב לנגן (נגן בלי כרטיס זיכרון עם אנדרואיד 11+, כשהאפליקציה עוד לא יצרה את התיקייה VODOS)
     const nowrite = /cannot write|cannot create/.test(e.message);
     if (nowrite) status('המחשב לא מצליח לכתוב לנגן', 'עדכנו את האפליקציה VODOS בנגן, פתחו אותה ואשרו גישה לקבצים — ואז נתקו, חברו ולחצו שוב "התחל עדכון"', { error: true });
+    // המכשיר מחובר, אבל אין בו אחסון שאפשר להעתיק אליו: הכרטיס הוצא, או שהאפליקציה לא נפתחה בו אף פעם
+    else if (/no storage/.test(e.message)) status('לא נמצא לאן להעתיק', 'בדקו שכרטיס הזיכרון בנגן, פתחו פעם אחת את VODOS בנגן — ואז נתקו, חברו ולחצו שוב "התחל עדכון"', { error: true });
     else status(net ? 'אין חיבור לאינטרנט' : 'העדכון נכשל', net ? 'בדקו שיש אינטרנט במחשב ולחצו שוב "התחל עדכון"' : 'נתקו וחברו שוב את הנגן', { error: true });
   } finally {
     clearInterval(stopTimer);

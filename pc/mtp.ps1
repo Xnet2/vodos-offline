@@ -50,16 +50,27 @@ function Storage-Names {
   return $names
 }
 
-# מיד אחרי החיבור אנדרואיד מציג קודם את הזיכרון הפנימי ורק אחר כך את הכרטיס. מחכים (עד 20 שניות) שהאחסון
-# שעבד בפעם הקודמת יופיע, ושרשימת האחסונים תפסיק להשתנות — אחרת בוחרים בטעות בזיכרון הפנימי
+# הזיכרון הפנימי של המכשיר (להבדיל מכרטיס זיכרון), לפי השם שאנדרואיד נותן לו
+function Test-Internal($name) { return $name -match 'פנימי|internal' }
+
+# מיד אחרי החיבור אנדרואיד מציג קודם את הזיכרון הפנימי ורק אחר כך את הכרטיס. מחכים שהאחסון שעבד בפעם
+# הקודמת יופיע, ושרשימת האחסונים תפסיק להשתנות — אחרת בוחרים בטעות בזיכרון הפנימי.
+# השם של הכרטיס יכול להשתנות (למשל מ-UsbStorage ל-android): אם הרשימה יציבה 12 שניות, השם השמור לא בה, ויש בה
+# כרטיס אחר — מוותרים על השם השמור ובוחרים מחדש. אם יש רק זיכרון פנימי — ממשיכים לחכות לכרטיס (עד 35 שניות)
 function Wait-Storages {
-  $end = (Get-Date).AddSeconds($(if ($Storage) { 60 } else { 20 })); $prev = $null  # הכרטיס שכבר יש בו סרטונים — מחכים לו יותר
+  if ($script:WaitFailed) { return }  # כבר חיכינו בפקודה הזו, והאחסון לא הופיע
+  $end = (Get-Date).AddSeconds($(if ($Storage) { 35 } else { 20 })); $prev = $null; $since = Get-Date
   while ((Get-Date) -lt $end) {
-    $now = @(Storage-Names) -join '|'
-    if ($now -and $now -eq $prev -and (-not $Storage -or @(Storage-Names) -contains $Storage)) { return }
+    $names = @(Storage-Names); $now = $names -join '|'
+    if ($now -ne $prev) { $since = Get-Date }
+    elseif ($now) {
+      if (-not $Storage -or $names -contains $Storage) { return }
+      if (((Get-Date) - $since).TotalSeconds -ge 12 -and @($names | Where-Object { -not (Test-Internal $_) }).Count) { $script:Storage = ''; return }
+    }
     $prev = $now
     Start-Sleep -Milliseconds 1500
   }
+  if ($Storage) { $script:WaitFailed = $true }
 }
 
 # האם המכשיר עדיין מחובר — בודקים לפני כל העתקה, כי העתקה למכשיר שנותק מקפיצה חלון שגיאה של Windows
@@ -90,6 +101,7 @@ function Get-Storages {
       $hasIndex = [bool]($files -and (@($files.Items()) | Where-Object { $_.Name -like 'index-*.json' }))
       if ($hasIndex) { $score += 2e15 }                          # הסרטונים כבר שם — הכי חשוב
       if ($Storage -and $s.Name -eq $Storage) { $score += 1e15 }
+      if (Test-Internal $s.Name) { $score -= 1e14 }              # כרטיס זיכרון עדיף על הזיכרון הפנימי, גם אם פנוי בו פחות
       $list += [pscustomobject]@{ Item = $s; Score = $score; HasIndex = $hasIndex }
     }
   }
@@ -142,7 +154,7 @@ switch ($Action) {
   # מה כבר יש בנגן, וקובץ ה-state האחרון של האפליקציה (אהבתי / נצפו / הגדרות) — מועתק ל-<Local> ונקרא משם
   'state' {
     $s = Get-Storage
-    if (-not $s) { Out-Json @{ error = 'not connected' }; return }
+    if (-not $s) { Out-Json @{ error = $(if (Test-Connected) { 'no storage' } else { 'not connected' }) }; return }
     $folder = Get-Path $s.GetFolder (Resolve-Target $s.GetFolder)
     if (-not $folder) { Out-Json @{ have = @(); state = $null }; break }
     $items = @($folder.Items())
@@ -286,7 +298,7 @@ if ($Action -eq 'serve') {
     if (-not $line.Trim()) { continue }
     $req = $line | ConvertFrom-Json
     $Action = [string]$req.action; $Local = [string]$req.local; $List = [string]$req.list
-    $Storage = [string]$req.storage; $Session = [string]$req.session; $Clean = [string]$req.clean; $Wait = [string]$req.wait
+    $Storage = [string]$req.storage; $Session = [string]$req.session; $Clean = [string]$req.clean; $Wait = [string]$req.wait; $script:WaitFailed = $false
     try { Invoke-Action } catch { Out-Json @{ error = $_.Exception.Message } }
     Out-Json @{ end = $req.id }
   }
