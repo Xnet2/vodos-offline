@@ -12,13 +12,13 @@ import * as tls from 'node:tls';
 const { setDefaultCACertificates, getCACertificates } = tls; // קיימים רק בגרסאות Node חדשות
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { closeSync, createWriteStream, existsSync, openSync, readSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const VERSION = '2.6'; // pc/release.mjs מוודא שזה זהה לגרסה שמתפרסמת
+const VERSION = '2.7'; // pc/release.mjs מוודא שזה זהה לגרסה שמתפרסמת
 const GB = 1024 ** 3;
 const KEEP_FREE = 500 * 1024 ** 2;   // להשאיר לפחות 500MB פנויים בנגן
 const POLL_MS = 3000;                // כל כמה זמן לבדוק אם הנגן חובר (בדיקה מהירה)
@@ -44,9 +44,30 @@ const ui = {
   version: VERSION, update: null, updating: false, updateError: '', // גרסה חדשה של התוכנה: {version, notes}
 };
 
+// ברקע אין מסך לכתוב אליו, ולפעמים ה"מסך" שהתוכנה קיבלה כבר סגור: הכתיבה נכשלת (EPIPE), הכישלון נרשם ביומן,
+// שוב נכתב למסך, ושוב נכשל — לולאה שממלאת את הדיסק. לכן כותבים למסך רק כשמריצים ידנית, ומתעלמים מכישלון שלו
+const SCREEN = process.argv.includes('--once');
+for (const n of ['stdout', 'stderr']) { try { process[n].on('error', () => {}); } catch {} }
+
+// היומן לא גדל בלי סוף: מעל 2MB נשאר רק הסוף שלו (ובלי השורות החוזרות של התקלה הזו מגרסאות קודמות)
+const LOG_MAX = 2 * 1024 ** 2;
+function trimLog() {
+  for (const name of ['vodos-log.txt', 'vodos-log2.txt']) {
+    try {
+      const p = join(HOME, name), size = statSync(p).size;
+      if (size <= LOG_MAX) continue;
+      const buf = Buffer.alloc(LOG_MAX / 4), fd = openSync(p, 'r');
+      try { readSync(fd, buf, 0, buf.length, size - buf.length); } finally { closeSync(fd); }
+      writeFileSync(p, buf.toString('utf8').split('\n').slice(1).filter(l => !/EPIPE|^    at /.test(l)).join('\n'));
+    } catch {}
+  }
+}
+
+let logCount = 0;
 function log(...a) {
+  if (logCount++ % 200 === 0) trimLog();
   const line = new Date().toLocaleString('he-IL') + '  ' + a.join(' ');
-  console.log(line);
+  if (SCREEN) console.log(line);
   ui.log.push(line); if (ui.log.length > 80) ui.log.shift();
   // אם log.txt נעול או חסום לכתיבה — ממשיכים ביומן חלופי, העיקר לא לעצור
   for (const name of ['vodos-log.txt', 'vodos-log2.txt']) { try { appendFileSync(join(HOME, name), line + '\n'); return; } catch {} }
@@ -106,6 +127,7 @@ function getWorker() {
     else { p.lines.push(o); if (p.onLine) p.onLine(o); }
   });
   child.on('error', () => {});
+  child.stdin.on('error', () => {}); // התהליך נסגר באמצע פקודה — 'close' מטפל בזה
   child.on('close', () => { if (worker === w) worker = null; if (w.pending) w.pending.finish({ error: 'mtp.ps1 נסגר' }); });
   worker = w;
   return w;
@@ -708,6 +730,14 @@ async function main() {
 }
 
 // תקלה לא צפויה לא מפילה את התוכנה — רק נרשמת ביומן
-process.on('uncaughtException', (e) => log('תקלה:', e.stack || e.message));
-process.on('unhandledRejection', (e) => log('תקלה:', (e && e.stack) || e));
+// אותה תקלה שחוזרת נרשמת פעם בדקה, ולא יותר מ-20 תקלות בדקה בסך הכל
+const faults = new Map(); let faultMinute = 0, faultCount = 0;
+function fault(e) {
+  const text = String((e && e.stack) || e), now = Date.now();
+  if (now - faultMinute > 60e3) { faultMinute = now; faultCount = 0; faults.clear(); }
+  if (faults.has(text) || ++faultCount > 20) return;
+  faults.set(text, now); log('תקלה:', text);
+}
+process.on('uncaughtException', fault);
+process.on('unhandledRejection', fault);
 main().catch(e => { log('שגיאה:', e.stack || e.message); process.exit(1); });

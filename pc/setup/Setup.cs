@@ -102,7 +102,8 @@ public static class Installer {
   }
 
   public static void Launch(string vbs) {
-    using (Process.Start(new ProcessStartInfo("wscript.exe", "\"" + vbs + "\"") { UseShellExecute = false })) { }
+    // UseShellExecute — כדי שהתוכנה לא תקבל בירושה את הפלט של מי שפתח את ההתקנה
+    using (Process.Start(new ProcessStartInfo("wscript.exe", "\"" + vbs + "\"") { UseShellExecute = true })) { }
   }
 
   private static bool WaitForServer(int seconds) {
