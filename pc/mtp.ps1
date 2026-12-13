@@ -241,7 +241,7 @@ switch ($Action) {
         if (-not $it) { $it = Get-Child $folder $n }
         if ($it -and [double]$it.ExtendedProperty('System.Size') -ge $size) { return $true }
         # גם באמצע קובץ גדול — כל 2 שניות בודקים אם ביקשו לעצור, כדי לא להתחיל את הבא
-        if ((Get-Date) -gt $nextStop) { $nextStop = (Get-Date).AddSeconds(2); if (Test-Stop) { $script:StopHit = $true; return $false } }
+        if ((Get-Date) -gt $nextStop) { $nextStop = (Get-Date).AddSeconds(2); if (-not (Test-Connected)) { return $false }; if (Test-Stop) { $script:StopHit = $true; return $false } }
       }
       return $false
     }
@@ -257,7 +257,7 @@ switch ($Action) {
       $okSync = Copy-One $sync
       Remove-Item -LiteralPath (Join-Path $Local $sync) -ErrorAction SilentlyContinue
       # אפילו הקובץ הקטן הזה לא הגיע — Windows לא מצליח לכתוב לנגן; עדיף להגיד מיד מאשר להיתקע על הסרטונים
-      if (-not $okSync -and -not $script:StopHit) { Out-Json @{ error = 'cannot write'; copied = 0 }; return }
+      if (-not $okSync -and -not $script:StopHit) { Out-Json @{ error = $(if (Test-Connected) { 'cannot write' } else { 'disconnected' }); copied = 0 }; return }
       if ($Clean) { Start-Sleep -Seconds 5 }  # זמן לאפליקציה למחוק את הישנים ולפנות מקום
     }
     $done = 0; $script:StopHit = $false
@@ -280,6 +280,8 @@ switch ($Action) {
         if (-not (Test-Path -LiteralPath $path)) { $done++; Out-Json @{ file = $n; ok = $false; skipped = $true; done = $done }; continue }
       }
       $ok = Copy-One $n
+      # נותק באמצע — הקובץ נשאר במחשב, כדי לא להוריד אותו שוב כשהנגן חוזר
+      if (-not $ok -and -not $script:StopHit -and -not (Test-Connected)) { Out-Json @{ error = 'disconnected'; copied = $done }; return }
       if ($Wait) { Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue }
       $done++
       Out-Json @{ file = $n; ok = $ok; done = $done }

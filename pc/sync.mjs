@@ -10,14 +10,15 @@ import http from 'node:http';
 import { setDefaultResultOrder } from 'node:dns';
 import * as tls from 'node:tls';
 const { setDefaultCACertificates, getCACertificates } = tls; // קיימים רק בגרסאות Node חדשות
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { createWriteStream, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
+const VERSION = '2.6'; // pc/release.mjs מוודא שזה זהה לגרסה שמתפרסמת
 const GB = 1024 ** 3;
 const KEEP_FREE = 500 * 1024 ** 2;   // להשאיר לפחות 500MB פנויים בנגן
 const POLL_MS = 3000;                // כל כמה זמן לבדוק אם הנגן חובר (בדיקה מהירה)
@@ -40,6 +41,7 @@ const ui = {
   connected: false, device: '', storage: '', free: 0,
   busy: false, title: '', text: '', error: false, done: 0, total: 0,
   last: null, log: [],
+  version: VERSION, update: null, updating: false, updateError: '', // גרסה חדשה של התוכנה: {version, notes}
 };
 
 function log(...a) {
@@ -212,9 +214,27 @@ const nameOf = (v) => {
   return v.source.replace(/[^a-z0-9]/gi, '') + '-' + createHash('sha1').update(fileKey(v.videoUrl)).digest('hex').slice(0, 12) + '.' + ext;
 };
 
-async function download(url, path, { video = true } = {}) {
+const reason = (e) => e.message + (e.cause ? ` (${e.cause.code || e.cause.message})` : '');
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// השרת ענה שהסרטון לא זמין (נמחק, או שנטפרי עוד לא אישר) — אין טעם לנסות שוב. כל תקלה אחרת היא תקלת חיבור
+const isFinal = (e) => /^HTTP 4(?!08|29)|^not a/.test(e.message);
+
+// עד 3 ניסיונות: לשרתים של הסרטונים החיבור נתקע לפעמים לרגע, ובניסיון הבא הוא עובד
+async function downloadRetry(url, path, signal) {
+  for (let i = 1; ; i++) {
+    try { return await download(url, path, { signal }); }
+    catch (e) {
+      if (i === 3 || isFinal(e) || signal.aborted) throw e;
+      await sleep(i * 2500);
+    }
+  }
+}
+
+async function download(url, path, { video = true, signal } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 180000);
+  const stop = () => ctrl.abort();
+  if (signal) { if (signal.aborted) stop(); else signal.addEventListener('abort', stop); }
   try {
     const res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 VODOS-M36' } });
     const type = res.headers.get('content-type') || '';
@@ -224,7 +244,7 @@ async function download(url, path, { video = true } = {}) {
     await pipeline(Readable.fromWeb(res.body), createWriteStream(path + '.part'));
     if (video) { try { faststart(path + '.part'); } catch (e) { log('faststart:', e.message); } }
     renameSync(path + '.part', path);
-  } finally { clearTimeout(timer); rmSync(path + '.part', { force: true }); }
+  } finally { clearTimeout(timer); if (signal) signal.removeEventListener('abort', stop); rm(path + '.part'); }
 }
 
 // בחלק מהסרטונים "תוכן העניינים" (moov) נמצא בסוף הקובץ, והנגן צריך לקרוא עד הסוף לפני שהוא מתחיל לנגן.
@@ -306,8 +326,9 @@ const EST = 12 * 1024 ** 2; // שרת שלא אומר מה הגודל — מני
 function clearTmp() { try { for (const f of readdirSync(CACHE)) rm(join(CACHE, f)); } catch {} }
 function touch(p) { try { writeFileSync(p, ''); } catch {} }
 
-// הגודל של סרטון בשרת, בלי להוריד אותו (בקשה לבייט הראשון בלבד); -1 — לא זמין (או דף "נשלח לבדיקה" של נטפרי)
-async function remoteSize(url) {
+// הגודל של סרטון בשרת, בלי להוריד אותו (בקשה לבייט הראשון בלבד); -1 — לא זמין (או דף "נשלח לבדיקה" של נטפרי).
+// תקלת חיבור: ניסיון נוסף, ואם גם הוא נכשל — מניחים גודל ממוצע, וההורדה עצמה תנסה שוב
+async function remoteSize(url, again = true) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
@@ -318,24 +339,42 @@ async function remoteSize(url) {
     if (m) return +m[1];
     const len = +res.headers.get('content-length');
     return res.status === 200 && len > 1 ? len : EST;
-  } catch { return -1; } finally { clearTimeout(timer); }
+  } catch { return again ? remoteSize(url, false) : EST; } finally { clearTimeout(timer); }
 }
 
 // st — מה שנקרא מהנגן: have (כל הקבצים), sizes (הסרטונים והגודל שלהם), free
 // days — "סרטונים מה-X ימים האחרונים": רק סרטונים שעלו בימים האלה (כל השאר נמחק מהנגן, חוץ מ"אהבתי"). 0 = בלי הגבלה
-async function update(st, KEEP, days) {
-  clearTmp();
+// resume — ממשיכים אחרי ניתוק: סרטונים שכבר ירדו ועוד לא הועתקו נשארו בתיקייה הזמנית, ולא יורדים שוב
+const localSize = new Map(); // הגודל של סרטון שירד — אם בנגן יש ממנו פחות, ההעתקה נקטעה באמצע
+let copiedBefore = 0;        // כמה סרטונים הועתקו בעדכון הזה לפני ניתוק
+let dlNow = null;            // ההורדות שרצות עכשיו: { abort, all }
+async function stopDownloads() { if (dlNow) { dlNow.abort(); await dlNow.all; dlNow = null; } }
+
+async function update(st, KEEP, days, resume) {
+  await stopDownloads();
+  if (resume) { for (const f of readdirSync(CACHE)) if (/\.(skip|part|tmp)$|^index-/.test(f)) rm(join(CACHE, f)); }
+  else { clearTmp(); copiedBefore = 0; }
   status('בודק מה חדש…', 'קורא את רשימת הסרטונים' + KEEP);
   const cfg = await loadConfig();
   const liked = likedNames(), sizes = st.sizes || {}, onDevice = new Set(st.have || []);
   const since = days > 0 ? Date.now() - days * 86400e3 : 0;
-  const all = (await loadVideos(cfg)).filter(v => !watched.has(nameOf(v)) && !liked.has(nameOf(v)) && (failed.get(v.videoUrl) || 0) <= Date.now()
+  const cut = (f) => localSize.has(f) && sizes[f] < localSize.get(f); // הועתק רק חלק מהקובץ — האפליקציה תמחק אותו
+  const table = await loadVideos(cfg), blocked = (v) => (failed.get(v.videoUrl) || 0) > Date.now();
+  const all = table.filter(v => !watched.has(nameOf(v)) && !liked.has(nameOf(v)) && !blocked(v) && !cut(nameOf(v))
     && (!since || (Date.parse(v.timestamp) || 0) >= since));
-  // "אהבתי" שבנגן נשארים תמיד, ולא נספרים בנפח
-  const keepLiked = likes.filter(v => onDevice.has(v.f));
+  // "אהבתי" נשארים תמיד, ולא נספרים בנפח. מה שחסר בנגן (למשל כרטיס חדש) יורד מחדש, אם הוא עוד בטבלה
+  const keepLiked = likes.filter(v => onDevice.has(v.f) && !cut(v.f)), likedGet = [];
+  const missing = table.map(v => ({ ...v, f: nameOf(v) })).filter(v => liked.has(v.f) && !onDevice.has(v.f) && !blocked(v));
   // המקום של כל הסרטונים שבנגן (חוץ מ"אהבתי") מתפנה — וכל סרטון שנבחר נספר, גם אם הוא כבר שם
   let room = (st.free || 0) - KEEP_FREE, used = 0;
   for (const f in sizes) if (!liked.has(f)) room += sizes[f];
+  for (let i = 0; i < missing.length && !stopRequested; i += 8) {
+    const batch = missing.slice(i, i + 8), got = await Promise.all(batch.map(v => remoteSize(v.videoUrl)));
+    batch.forEach((v, j) => {
+      if (got[j] < 0) failed.set(v.videoUrl, Date.now() + 6 * 3600e3);
+      else if (got[j] <= room) { room -= got[j]; likedGet.push(v); }
+    });
+  }
   const budget = settings.deviceGB * GB, picked = [];
   // מהחדש לישן, עד הנפח — ונעצרים בראשון שלא נכנס, כדי שבנגן יהיו בדיוק הכי חדשים
   scan: for (let i = 0; i < all.length; i += 8) {
@@ -351,12 +390,12 @@ async function update(st, KEEP, days) {
     }
   }
   if (stopRequested) return;
-  const toGet = picked.filter(v => !v.have);
-  log(`עדכון${days ? ` (${days} ימים אחרונים)` : ''}: ${picked.length} סרטונים (${(used / GB).toFixed(2)}GB מתוך ${settings.deviceGB}GB), ${toGet.length} חדשים להוריד, ועוד ${keepLiked.length} אהבתי`);
+  const toGet = likedGet.concat(picked.filter(v => !v.have));
+  log(`עדכון${days ? ` (${days} ימים אחרונים)` : ''}: ${picked.length} סרטונים (${(used / GB).toFixed(2)}GB מתוך ${settings.deviceGB}GB), ${toGet.length - likedGet.length} חדשים להוריד, ועוד ${keepLiked.length} אהבתי` + (likedGet.length ? ` (ו-${likedGet.length} אהבתי שחסרים בנגן יורדים מחדש)` : ''));
 
   // תמונה לכל מקור (קטנות — מורידים לפני ההעתקה)
   const sources = {};
-  for (const v of picked) {
+  for (const v of likedGet.concat(picked)) {
     if (sources[v.source]) continue;
     const src = { name: v.sourceName || v.source };
     const av = (cfg.SOURCE_AVATARS || {})[v.source] || v.avatar || '';
@@ -372,56 +411,80 @@ async function update(st, KEEP, days) {
   for (const v of keepLiked) if (!sources[v.s]) sources[v.s] = { name: v.s };
 
   const index = 'index-' + Date.now() + '.json';
-  const names = keepLiked.map(v => v.f).concat(picked.map(v => v.f), Object.values(sources).map(s => s.avatar).filter(a => a && !a.startsWith('data:')), [index]);
+  const names = keepLiked.concat(likedGet, picked).map(v => v.f).concat( Object.values(sources).map(s => s.avatar).filter(a => a && !a.startsWith('data:')), [index]);
   for (const f of readdirSync(HOME)) if (/^push-.*\.txt$/.test(f)) rm(join(HOME, f));
   const list = join(HOME, 'push-' + Date.now() + '.txt');
   writeFileSync(list, names.join('\n'), 'utf8');
 
   // ההורדות רצות ברקע בזמן ש-mtp.ps1 מעתיק; סרטון שנכשל מסומן <שם>.skip, ו-mtp.ps1 ממשיך לבא
-  let stopDl = false, got = 0;
-  const arrived = new Set(), queue = toGet[Symbol.iterator]();
+  let got = 0, done = 0, total = 0, allCopied;
+  const ctrl = new AbortController(), copiedOk = new Set(), queue = toGet[Symbol.iterator]();
+  const copying = new Promise(r => { allCopied = r; }); // נפתר כשכל הקבצים (חוץ מהרשימה, שהיא האחרונה) טופלו
   async function dl() {
     for (const v of queue) {
       const p = join(CACHE, v.f);
-      if (stopDl || stopRequested) { touch(p + '.skip'); continue; }
-      try { await download(v.videoUrl, p); arrived.add(v.f); got++; }
-      catch (e) { failed.set(v.videoUrl, Date.now() + 6 * 3600e3); log('הורדה נכשלה:', v.f, e.message); touch(p + '.skip'); }
+      if (ctrl.signal.aborted || stopRequested) { touch(p + '.skip'); continue; }
+      try {
+        if (!existsSync(p)) await downloadRetry(v.videoUrl, p, ctrl.signal);
+        got++;
+        try { localSize.set(v.f, statSync(p).size); } catch {} // אולי כבר הועתק ונמחק
+      } catch (e) {
+        if (isFinal(e)) failed.set(v.videoUrl, Date.now() + 6 * 3600e3);
+        if (!ctrl.signal.aborted) log('הורדה נכשלה:', v.f, reason(e));
+        touch(p + '.skip');
+      }
     }
   }
-  const downloads = Promise.all([dl(), dl(), dl()]).then(() => {
-    // הרשימה לאפליקציה — רק מה שכבר בנגן או שירד (נכתבת בשם זמני ואז מקבלת את השם, כדי ש-mtp.ps1 לא יעתיק חצי קובץ)
-    const ok = picked.filter(v => v.have || arrived.has(v.f));
+  const downloads = Promise.all([dl(), dl(), dl(), copying]).then(() => {
+    if (ctrl.signal.aborted) return;
+    // הרשימה לאפליקציה — רק מה שבאמת בנגן (נכתבת בשם זמני ואז מקבלת את השם, כדי ש-mtp.ps1 לא יעתיק חצי קובץ)
+    const ok = picked.filter(v => v.have || copiedOk.has(v.f)), okLiked = likedGet.filter(v => copiedOk.has(v.f));
     writeFileSync(join(CACHE, index + '.tmp'), JSON.stringify({
       created: new Date().toISOString(), sources,
       videos: keepLiked.map(v => ({ f: v.f, s: v.s, t: v.t, ts: v.ts }))
-        .concat(ok.map(v => ({ f: v.f, s: v.source, t: v.text, ts: v.timestamp }))),
+        .concat(okLiked.concat(ok).map(v => ({ f: v.f, s: v.source, t: v.text, ts: v.timestamp }))),
     }));
     renameSync(join(CACHE, index + '.tmp'), join(CACHE, index));
   }).catch((e) => { log('הרשימה לנגן לא נכתבה:', e.message); touch(join(CACHE, index + '.skip')); }); // שלא יחכה לה לנצח
+  dlNow = { abort: () => { ctrl.abort(); allCopied(); }, all: downloads };
 
   status('מעדכן את הנגן', `מוריד ומעתיק ${toGet.length} סרטונים חדשים` + KEEP);
   await statusFlush();
-  let done = 0, total = 0;
   const out = await ps(['push', '-Local', CACHE, '-List', list, '-Clean', '1', '-Wait', '1'], (o) => {
     // ההתקדמות גם בחלון במחשב (בנגן — לפי קובץ ה-sync)
     if (o.todo != null) { total = o.todo; Object.assign(ui, { title: 'מוריד ומעתיק לנגן', text: total ? `0 מתוך ${total}` : 'אין סרטונים חדשים', done: 0, total }); }
+    if (o.file && o.ok) copiedOk.add(o.file);
     if (o.file) { done = o.done; Object.assign(ui, { done, text: `${done} מתוך ${total}` + (got < toGet.length ? ` · הורדו ${got}` : '') }); }
+    if (done >= total - 1) allCopied();
   });
-  stopDl = true;
-  downloads.finally(clearTmp); // הורדה שעוד באמצע — נמחקת כשהיא מסתיימת
+  await stopDownloads(); // הסתיים, נעצר או נותק — הורדה שעוד באמצע מתבטלת
+  const copiedNow = [...copiedOk].filter(f => /\.(mp4|mov|m4v|webm)$/.test(f)).length, copied = copiedBefore + copiedNow;
+  copiedBefore = copied;
   const err = out.find(o => o.error);
   if (err) throw new Error(err.error);
   if (out.some(o => o.timeout)) throw new Error('ההעתקה נתקעה');
   const stopped = out.find(o => o.stopped);
   if (stopped) { stopRequested = true; log(`העדכון הופסק (${stopped.copied} קבצים הועתקו)`); return; }
-  const copied = out.filter(o => o.file && o.ok && /\.(mp4|mov|m4v|webm)$/.test(o.file)).length;
-  const bad = toGet.length - copied;
+  const bad = toGet.length - copiedNow;
   log(`הועתקו ${copied} סרטונים חדשים` + (bad > 0 ? `, ${bad} לא הצליחו` : ''));
-  ui.last = { at: new Date().toISOString(), copied, videos: picked.length + keepLiked.length, days: days || 0 };
+  const inPlayer = keepLiked.length + picked.filter(v => v.have).length + copiedNow;
+  ui.last = { at: new Date().toISOString(), copied, videos: inPlayer, days: days || 0 };
   saveJSON('last.json', ui.last);
-  Object.assign(ui, { title: 'הנגן מעודכן ✓', text: (copied ? `נוספו ${copied} סרטונים חדשים` : 'אין סרטונים חדשים') + ` · ${picked.length + keepLiked.length} בנגן`, error: false, done: 0, total: 0 });
+  Object.assign(ui, { title: 'הנגן מעודכן ✓', text: (copied ? `נוספו ${copied} סרטונים חדשים` : 'אין סרטונים חדשים') + ` · ${inPlayer} בנגן`, error: false, done: 0, total: 0 });
 }
 
+
+// ניתוק רגעי (כבל שזז, Windows, או כרטיס שעוד לא עלה): מחכים לנגן עד דקה וחצי
+async function waitForDevice(noCard) {
+  const end = Date.now() + 90e3;
+  ui.connected = false;
+  while (Date.now() < end && !stopRequested) {
+    Object.assign(ui, { title: noCard ? 'מחכה לכרטיס הזיכרון' : 'הקשר עם הנגן נותק', text: noCard ? 'הנגן מחובר, אבל הכרטיס עוד לא עלה…' : 'מחכה שהנגן יחזור, והעדכון ימשיך מאותו מקום…', error: false, done: 0, total: 0 });
+    if (await findDevice()) { ui.connected = true; log(noCard ? 'מנסים שוב' : 'הנגן חזר, ממשיכים'); return true; }
+    await sleep(2000);
+  }
+  return false;
+}
 
 async function syncDevice(dev, days = 0) {
   const KEEP = ' · אל תנתקו את הנגן';
@@ -441,7 +504,8 @@ async function syncDevice(dev, days = 0) {
     return checking;
   };
   const stoppedMsg = () => status('העדכון הופסק', 'הסרטונים שכבר הגיעו לנגן נשארים. חברו שוב כדי להמשיך', { error: true });
-  try {
+  // קריאה מהנגן, בחירה והעתקה
+  const attempt = async (resume) => {
     const tmp = join(HOME, 'from-device');
     mkdirSync(tmp, { recursive: true });
     await statusFlush();
@@ -455,9 +519,23 @@ async function syncDevice(dev, days = 0) {
     if (st && st.state) applyState(st.state);
     log(`אחסון: ${st.storage}, פנוי ${((st.free || 0) / GB).toFixed(1)}GB`);
     // עצירה נבדקת: עכשיו, כל 5 שניות בזמן הבחירה, ולפני כל קובץ בהעתקה (ב-mtp.ps1)
-    if (await checkStop()) { stoppedMsg(); return; }
+    if (await checkStop()) return;
     stopTimer = setInterval(checkStop, 5000);
-    await update(st, KEEP, days);
+    await update(st, KEEP, days, resume);
+  };
+  try {
+    for (let i = 1; ; i++) {
+      try { await attempt(i > 1); break; }
+      catch (e) {
+        clearInterval(stopTimer);
+        if (stopRequested) break;
+        const lost = /^(disconnected|no storage|not connected|mtp\.ps1 נסגר|קריאה מהנגן נתקעה)$/.test(e.message);
+        if (!lost || i === 5) throw e;
+        const noCard = e.message === 'no storage';
+        log(noCard ? 'כרטיס הזיכרון עוד לא נמצא בנגן' : `הקשר עם הנגן נותק (${e.message}), מחכה שיחזור…`);
+        if (!(await waitForDevice(noCard))) { if (stopRequested) break; throw e; }
+      }
+    }
     if (stopRequested) stoppedMsg();
     else if (storagePref) saveJSON('storage2.json', { name: storagePref });
   } catch (e) {
@@ -472,6 +550,8 @@ async function syncDevice(dev, days = 0) {
     else status(net ? 'אין חיבור לאינטרנט' : 'העדכון נכשל', net ? 'בדקו שיש אינטרנט במחשב ולחצו שוב "התחל עדכון"' : 'נתקו וחברו שוב את הנגן', { error: true });
   } finally {
     clearInterval(stopTimer);
+    await stopDownloads();
+    clearTmp();
     if (checking) await checking;
     await statusFlush();
     stopRequested = false;
@@ -480,12 +560,68 @@ async function syncDevice(dev, days = 0) {
   }
 }
 
+// ---- עדכון התוכנה עצמה, בלחיצה על "עדכן עכשיו" בחלון ----
+// version.json בגיטהאב אומר מה הגרסה האחרונה, ומה ה-sha256 של כל קובץ. הקבצים נלקחים מהתגית של אותה גרסה,
+// נבדקים (גם כדי שסינון לא יחליף או יקצר קובץ), ורק אם כולם תקינים מחליפים את הישנים והתוכנה עולה מחדש
+const RAW = 'https://raw.githubusercontent.com/Xnet2/vodos-offline/';
+const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+let release = null, lastCheck = 0;
+async function checkUpdate() {
+  lastCheck = Date.now();
+  try {
+    const r = JSON.parse(await getText(RAW + 'main/pc/version.json?t=' + Date.now()));
+    if (!/^\d+(\.\d+){1,2}$/.test(r.version) || !newer(r.version, VERSION)) { release = ui.update = null; return; }
+    if (!release || release.version !== r.version) log('יש גרסה חדשה של התוכנה:', r.version);
+    release = r; ui.update = { version: r.version, notes: (r.notes || []).map(String).slice(0, 6) };
+  } catch (e) { log('בדיקת גרסה לא הצליחה:', e.message); }
+}
+
+async function installUpdate() {
+  if (!release || ui.updating || ui.busy) return;
+  ui.updating = true; ui.updateError = '';
+  const tmp = join(HOME, 'update'), r = release;
+  try {
+    log('מעדכן את התוכנה לגרסה', r.version);
+    rmSync(tmp, { recursive: true, force: true }); mkdirSync(tmp, { recursive: true });
+    const names = Object.keys(r.files);
+    if (!names.includes('sync.mjs') || names.some(n => !/^[\w-]+\.(mjs|ps1|html)$/.test(n))) throw new Error('רשימת קבצים לא תקינה');
+    for (const n of names) {
+      let buf;
+      for (let i = 1; ; i++) {
+        try {
+          const res = await fetch(RAW + 'v' + r.version + '/pc/' + n, { signal: AbortSignal.timeout(60e3) });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          buf = Buffer.from(await res.arrayBuffer()); break;
+        } catch (e) { if (i === 3) throw e; await sleep(i * 2000); }
+      }
+      if (createHash('sha256').update(buf).digest('hex') !== r.files[n]) throw new Error('הקובץ ' + n + ' לא הגיע שלם');
+      writeFileSync(join(tmp, n), buf);
+    }
+    if (spawnSync(process.execPath, ['--check', join(tmp, 'sync.mjs')], { windowsHide: true }).status !== 0) throw new Error('הגרסה החדשה לא מתאימה למחשב הזה');
+    if (ui.busy) throw new Error('התחיל עדכון של הנגן');
+    // מחליפים; אם קובץ אחד נכשל — מחזירים את כולם
+    const old = names.map(n => { try { return [n, readFileSync(join(here, n))]; } catch { return [n, null]; } });
+    try { for (const n of names) writeFileSync(join(here, n), readFileSync(join(tmp, n))); }
+    catch (e) { for (const [n, b] of old) if (b) { try { writeFileSync(join(here, n), b); } catch {} } throw e; }
+    log('התוכנה עודכנה, עולה מחדש');
+    if (worker) { try { worker.child.kill(); } catch {} }
+    spawn(process.execPath, [join(here, 'sync.mjs')], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    setTimeout(() => process.exit(0), 200);
+  } catch (e) {
+    log('עדכון התוכנה נכשל:', reason(e));
+    ui.updateError = 'העדכון לא הצליח. נסו שוב בעוד כמה דקות.'; ui.updating = false;
+  } finally { try { rmSync(tmp, { recursive: true, force: true }); } catch {} }
+}
+
 // ---- חלון המצב במחשב: http://127.0.0.1:47800 (קיצור "VODOS" על שולחן העבודה) ----
 // עצירה מהחלון: קובץ stop-<מזהה החיבור>.flag במחשב — mtp.ps1 בודק גם אותו, כמו את בקשת העצירה מהנגן
 function stopFlag() { return join(HOME, `stop-${session}.flag`); }
 function startServer() {
   const page = join(here, 'status.html');
-  http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
+    // פעולות — רק מהחלון עצמו, לא מאתר אחר שפתוח בדפדפן
+    if (req.method === 'POST' && req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) { res.writeHead(403); return res.end(); }
+    if (req.method === 'POST' && req.url === '/update') { installUpdate(); res.writeHead(204); return res.end(); }
     if (req.method === 'POST' && req.url === '/stop') {
       if (ui.busy && !stopRequested) {
         try { writeFileSync(stopFlag(), ''); } catch {}
@@ -497,7 +633,7 @@ function startServer() {
     // ?days=3 — רק סרטונים מהימים האחרונים
     if (req.method === 'POST' && req.url.startsWith('/start')) {
       const days = Math.max(0, Math.min(365, parseInt(new URL(req.url, 'http://x').searchParams.get('days'), 10) || 0));
-      if (ui.connected && !ui.busy) { startNow = { days }; log('התחלת עדכון מהחלון במחשב' + (days ? ` (${days} ימים אחרונים)` : '')); wake(); }
+      if (ui.connected && !ui.busy && !ui.updating) { startNow = { days }; log('התחלת עדכון מהחלון במחשב' + (days ? ` (${days} ימים אחרונים)` : '')); wake(); }
       res.writeHead(204); return res.end();
     }
     if (req.url === '/status') {
@@ -516,7 +652,14 @@ function startServer() {
       catch { res.writeHead(500); return res.end('status.html missing'); }
     }
     res.writeHead(404); res.end();
-  }).on('error', (e) => log('חלון המצב לא עלה:', e.code || e.message)).listen(47800, '127.0.0.1');
+  });
+  // אחרי עדכון של התוכנה הגרסה הקודמת עוד סוגרת את הכתובת — מנסים שוב כמה שניות
+  let tries = 0;
+  server.on('error', (e) => {
+    if (e.code === 'EADDRINUSE' && ++tries <= 10) return setTimeout(() => server.listen(47800, '127.0.0.1'), 1000);
+    log('חלון המצב לא עלה:', e.code || e.message);
+  });
+  server.listen(47800, '127.0.0.1');
 }
 let startNow = false, wake = () => {};
 // בכל חיבור של הנגן — פותחים את חלון המצב בדפדפן (לשונית ישנה של החלון נסגרת לבד, ראו status.html)
@@ -533,7 +676,7 @@ async function findDevice() {
 
 async function main() {
   const once = process.argv.includes('--once');
-  log('VODOS לנגן התחיל' + (once ? ' (סנכרון אחד)' : ''));
+  log('VODOS לנגן ' + VERSION + ' התחיל' + (once ? ' (סנכרון אחד)' : ''));
   if (once) {
     const dev = await findDevice();
     if (!dev) { log('הנגן לא מחובר'); return; }
@@ -542,6 +685,7 @@ async function main() {
   }
   ui.last = loadJSON('last.json', null);
   startServer();
+  checkUpdate();
   clearTmp(); // סרטונים שנשארו מגרסה קודמת (שהורידה מראש למחשב) או מעדכון שנקטע
   let wasConnected = false;
   for (;;) {
@@ -553,10 +697,12 @@ async function main() {
       log('מכשיר חובר: ' + dev.device);
       startNow = false;
       openWindow();
+      if (Date.now() - lastCheck > 3600e3) checkUpdate();
     }
     wasConnected = !!dev;
     if (dev && startNow) { const { days } = startNow; startNow = false; await syncDevice(dev, days); continue; }
     if (!dev) startNow = false;
+    if (Date.now() - lastCheck > 24 * 3600e3) checkUpdate();
     await new Promise(r => { wake = r; setTimeout(r, POLL_MS); });
   }
 }

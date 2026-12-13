@@ -6,13 +6,13 @@
 ## הורדה
 
 - **האפליקציה לנגן:** [VODOS.apk](https://github.com/Xnet2/vodos-offline/releases/latest/download/VODOS.apk)
-- **התוכנה למחשב (Windows):** [VODOS-PC.zip](https://github.com/Xnet2/vodos-offline/releases/latest/download/VODOS-PC.zip)
+- **התוכנה למחשב (Windows):** [VODOS-Setup.exe](https://github.com/Xnet2/vodos-offline/releases/latest/download/VODOS-Setup.exe)
 
 ## התקנה
 
 1. **בנגן:** מעתיקים את `VODOS.apk` לנגן, פותחים אותו במנהל הקבצים ומתקינים (אם מתבקש — לאשר התקנה ממקור לא ידוע).
    **פותחים את האפליקציה פעם אחת** — כך המחשב יזהה את הנגן.
-2. **במחשב:** פורסים את `VODOS-PC.zip` ולוחצים פעמיים על `install.cmd`.
+2. **במחשב:** פותחים את `VODOS-Setup.exe` ולוחצים "התקנה". גרסאות חדשות מתקינים מהחלון של VODOS, בלחיצה על "עדכן עכשיו".
    התוכנה תרוץ ברקע ותופעל אוטומטית בכל הדלקה של המחשב (אם חסר Node.js — היא מתקינה אותו).
 3. **מחברים את הנגן ב-USB** (מצב העברת קבצים / MTP). בנגן קופצת התראה עם ההתקדמות, וכשכתוב "הנגן מעודכן" — אפשר לנתק.
 
