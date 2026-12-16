@@ -395,6 +395,23 @@ async function remoteSize(url, again = true) {
   } catch { return again ? remoteSize(url, false) : EST; } finally { clearTimeout(timer); }
 }
 
+// ---- רשימת הערוצים לבחירה בחלון ({id, name, count — כמה סרטונים מהשבוע האחרון}), מהטבלה של האתר ----
+let channels = [], channelsAt = 0;
+const channelName = (id) => (channels.find(c => c.id === id) || {}).name || id;
+async function loadChannels() {
+  channelsAt = Date.now();
+  try {
+    const all = await loadVideos(await loadConfig()), week = Date.now() - 7 * 86400e3, by = new Map();
+    for (const v of all) {
+      if (!v.source) continue;
+      const c = by.get(v.source) || { id: v.source, name: v.sourceName || v.source, count: 0 };
+      if ((Date.parse(v.timestamp) || 0) >= week) c.count++;
+      by.set(v.source, c);
+    }
+    channels = [...by.values()].sort((a, b) => b.count - a.count);
+  } catch (e) { log('רשימת הערוצים לא נטענה:', e.message); }
+}
+
 // st — מה שנקרא מהנגן: have (כל הקבצים), sizes (הסרטונים והגודל שלהם), free
 // days — "סרטונים מה-X ימים האחרונים": רק סרטונים שעלו בימים האלה (כל השאר נמחק מהנגן, חוץ מ"אהבתי"). 0 = בלי הגבלה
 // resume — ממשיכים אחרי ניתוק: סרטונים שכבר ירדו ועוד לא הועתקו נשארו בתיקייה הזמנית, ולא יורדים שוב
@@ -403,7 +420,8 @@ let copiedBefore = 0;        // כמה סרטונים הועתקו בעדכון 
 let dlNow = null;            // ההורדות שרצות עכשיו: { abort, all }
 async function stopDownloads() { if (dlNow) { dlNow.abort(); await dlNow.all; dlNow = null; } }
 
-async function update(st, KEEP, days, resume) {
+// src — רק מהערוצים האלה (מזהים, למשל ['hagizra']); ריק = כל הערוצים. כמו בימים: כל השאר נמחק מהנגן, חוץ מ"אהבתי"
+async function update(st, KEEP, days, resume, src = []) {
   await stopDownloads();
   if (resume) { for (const f of readdirSync(CACHE)) if (/\.(skip|part|tmp)$|^index-/.test(f)) rm(join(CACHE, f)); }
   else { clearTmp(); copiedBefore = 0; }
@@ -414,7 +432,7 @@ async function update(st, KEEP, days, resume) {
   const cut = (f) => localSize.has(f) && sizes[f] < localSize.get(f); // הועתק רק חלק מהקובץ — האפליקציה תמחק אותו
   const table = await loadVideos(cfg), blocked = (v) => (failed.get(v.videoUrl) || 0) > Date.now();
   const all = table.filter(v => !watched.has(nameOf(v)) && !liked.has(nameOf(v)) && !blocked(v) && !cut(nameOf(v))
-    && (!since || (Date.parse(v.timestamp) || 0) >= since));
+    && (!since || (Date.parse(v.timestamp) || 0) >= since) && (!src.length || src.includes(v.source)));
   // "אהבתי" נשארים תמיד, ולא נספרים בנפח. מה שחסר בנגן (למשל כרטיס חדש) יורד מחדש, אם הוא עוד בטבלה
   const keepLiked = likes.filter(v => onDevice.has(v.f) && !cut(v.f)), likedGet = [];
   const missing = table.map(v => ({ ...v, f: nameOf(v) })).filter(v => liked.has(v.f) && !onDevice.has(v.f) && !blocked(v));
@@ -444,7 +462,7 @@ async function update(st, KEEP, days, resume) {
   }
   if (stopRequested) return;
   const toGet = likedGet.concat(picked.filter(v => !v.have));
-  log(`עדכון${days ? ` (${days} ימים אחרונים)` : ''}: ${picked.length} סרטונים (${(used / GB).toFixed(2)}GB מתוך ${settings.deviceGB}GB), ${toGet.length - likedGet.length} חדשים להוריד, ועוד ${keepLiked.length} אהבתי` + (likedGet.length ? ` (ו-${likedGet.length} אהבתי שחסרים בנגן יורדים מחדש)` : ''));
+  log(`עדכון${days ? ` (${days} ימים אחרונים)` : ''}${src.length ? ` (${src.map(channelName).join(', ')})` : ''}: ${picked.length} סרטונים (${(used / GB).toFixed(2)}GB מתוך ${settings.deviceGB}GB), ${toGet.length - likedGet.length} חדשים להוריד, ועוד ${keepLiked.length} אהבתי` + (likedGet.length ? ` (ו-${likedGet.length} אהבתי שחסרים בנגן יורדים מחדש)` : ''));
 
   // תמונה לכל מקור (קטנות — מורידים לפני ההעתקה)
   const sources = {};
@@ -521,7 +539,7 @@ async function update(st, KEEP, days, resume) {
   const bad = toGet.length - copiedNow;
   log(`הועתקו ${copied} סרטונים חדשים` + (bad > 0 ? `, ${bad} לא הצליחו` : ''));
   const inPlayer = keepLiked.length + picked.filter(v => v.have).length + copiedNow;
-  ui.last = { at: new Date().toISOString(), copied, videos: inPlayer, days: days || 0 };
+  ui.last = { at: new Date().toISOString(), copied, videos: inPlayer, days: days || 0, src: src.map(channelName) };
   saveJSON('last.json', ui.last);
   Object.assign(ui, { title: 'הנגן מעודכן ✓', text: (copied ? `נוספו ${copied} סרטונים חדשים` : 'אין סרטונים חדשים') + ` · ${inPlayer} בנגן`, error: false, done: 0, total: 0 });
 }
@@ -539,7 +557,7 @@ async function waitForDevice(noCard) {
   return false;
 }
 
-async function syncDevice(dev, days = 0) {
+async function syncDevice(dev, days = 0, src = []) {
   const KEEP = ' · אל תנתקו את הנגן';
   stopRequested = false;
   session = Date.now().toString(36); // מזהה החיבור — נשלח בכל הודעה; עצירה בנגן נכתבת כ-stop-<מזהה>.txt
@@ -574,7 +592,7 @@ async function syncDevice(dev, days = 0) {
     // עצירה נבדקת: עכשיו, כל 5 שניות בזמן הבחירה, ולפני כל קובץ בהעתקה (ב-mtp.ps1)
     if (await checkStop()) return;
     stopTimer = setInterval(checkStop, 5000);
-    await update(st, KEEP, days, resume);
+    await update(st, KEEP, days, resume, src);
   };
   try {
     for (let i = 1; ; i++) {
@@ -684,15 +702,20 @@ function startServer() {
     }
     // "התחל עדכון" בחלון — רק אז ניגשים לנגן (עד אז לא נכתב אליו כלום)
     // ?days=3 — רק סרטונים מהימים האחרונים
+    // ?src=hagizra,blackcat — רק מהערוצים האלה
     if (req.method === 'POST' && req.url.startsWith('/start')) {
-      const days = Math.max(0, Math.min(365, parseInt(new URL(req.url, 'http://x').searchParams.get('days'), 10) || 0));
-      if (ui.connected && !ui.busy && !ui.updating) { startNow = { days }; log('התחלת עדכון מהחלון במחשב' + (days ? ` (${days} ימים אחרונים)` : '')); wake(); }
+      const q = new URL(req.url, 'http://x').searchParams;
+      const days = Math.max(0, Math.min(365, parseInt(q.get('days'), 10) || 0));
+      const src = (q.get('src') || '').split(',').map(x => x.trim()).filter(x => /^[\w-]{1,40}$/.test(x)).slice(0, 30);
+      if (ui.connected && !ui.busy && !ui.updating) {
+        startNow = { days, src }; log('התחלת עדכון מהחלון במחשב' + (days ? ` (${days} ימים אחרונים)` : '') + (src.length ? ` (${src.map(channelName).join(', ')})` : '')); wake();
+      }
       res.writeHead(204); return res.end();
     }
     if (req.url === '/status') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify({
-        ...ui, stopping: stopRequested, settings, likes: likes.length, watched: watched.size,
+        ...ui, stopping: stopRequested, settings, likes: likes.length, watched: watched.size, channels,
       }));
     }
     // הלוגו המונפש של xnet2 (בראש החלון, מקשר לאתר)
@@ -739,6 +762,7 @@ async function main() {
   ui.last = loadJSON('last.json', null);
   startServer();
   checkUpdate();
+  loadChannels();
   clearTmp(); // סרטונים שנשארו מגרסה קודמת (שהורידה מראש למחשב) או מעדכון שנקטע
   let wasConnected = false;
   for (;;) {
@@ -751,9 +775,10 @@ async function main() {
       startNow = false;
       openWindow();
       if (Date.now() - lastCheck > 3600e3) checkUpdate();
+      if (Date.now() - channelsAt > 3600e3) loadChannels();
     }
     wasConnected = !!dev;
-    if (dev && startNow) { const { days } = startNow; startNow = false; await syncDevice(dev, days); continue; }
+    if (dev && startNow) { const { days, src } = startNow; startNow = false; await syncDevice(dev, days, src); continue; }
     if (!dev) startNow = false;
     if (Date.now() - lastCheck > 24 * 3600e3) checkUpdate();
     await new Promise(r => { wake = r; setTimeout(r, POLL_MS); });

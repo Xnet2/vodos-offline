@@ -68,6 +68,12 @@ a{color:inherit;text-decoration:none}
 .seg button{padding:12px 6px;border-radius:14px;background:var(--card);border:1.5px solid var(--line);font-weight:700;font-size:15px;transition:border-color .15s,box-shadow .15s}
 .seg button small{display:block;font-size:12px;font-weight:500;color:var(--gray);margin-top:1px}
 .seg button[aria-checked=true]{border-color:var(--accent);box-shadow:0 0 0 3px rgba(254,44,85,.12)}
+/* ערוצים: "כל הערוצים", או אחד או יותר */
+.chans{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.chans button{padding:8px 14px;border-radius:999px;background:var(--card);border:1.5px solid var(--line);font-weight:700;font-size:14px;transition:border-color .15s,background .15s,color .15s}
+.chans button small{font-weight:500;color:var(--gray);margin-inline-start:4px}
+.chans button[aria-pressed=true]{border-color:var(--accent);background:#fff0f3;color:var(--accent)}
+.chans button[aria-pressed=true] small{color:var(--accent);opacity:.75}
 .hint{margin:12px 2px 16px;font-size:13.5px;color:var(--ink2);line-height:1.55}
 .go{width:100%;padding:15px;border-radius:14px;background:linear-gradient(90deg,#ff3d64,var(--accent));color:#fff;font-weight:800;font-size:17px;box-shadow:0 8px 22px rgba(254,44,85,.28);transition:transform .1s,opacity .15s}
 .go:active{transform:scale(.99)}
@@ -128,6 +134,8 @@ footer a{font-weight:700;color:var(--ink2)}
         <button type="button" role="radio" data-days="3">3 ימים<small>אחרונים</small></button>
         <button type="button" role="radio" data-days="7">שבוע<small>אחרון</small></button>
       </div>
+      <h2 id="chanTitle" style="margin-top:16px">מאילו ערוצים?</h2>
+      <div class="chans" id="chans" role="group" aria-label="ערוצים"></div>
       <p class="hint" id="hint"></p>
       <button class="go" id="go">התחל עדכון</button>
     </div>
@@ -161,12 +169,42 @@ function daysLabel(n) { return n === 1 ? 'היום האחרון' : n === 7 ? 'ה
 // הבחירה "אילו סרטונים" נשמרת בדפדפן
 var days = 0;
 try { days = parseInt(localStorage.getItem('vodos_days'), 10) || 0; } catch (e) {}
+// ערוצים: [] = כל הערוצים. נשמר בדפדפן
+var src = [];
+try { src = JSON.parse(localStorage.getItem('vodos_src')) || []; } catch (e) {}
+var chanKey = '';
+function showChans() {
+  var list = (lastS && lastS.channels) || [], key = list.map(function (c) { return c.id + c.count; }).join() + '|' + src.join();
+  $('chanTitle').hidden = $('chans').hidden = !list.length;
+  if (key === chanKey) return;
+  chanKey = key;
+  var names = {}; list.forEach(function (c) { names[c.id] = 1; });
+  src = src.filter(function (id) { return names[id]; }); // ערוץ שכבר לא קיים
+  var h = '<button type="button" data-src="" aria-pressed="' + !src.length + '">כל הערוצים</button>';
+  list.forEach(function (c) {
+    h += '<button type="button" data-src="' + c.id + '" aria-pressed="' + (src.indexOf(c.id) >= 0) + '">' + c.name.replace(/[<&]/g, '') + (c.count ? '<small>' + c.count + '</small>' : '') + '</button>';
+  });
+  $('chans').innerHTML = h;
+}
+$('chans').addEventListener('click', function (e) {
+  var b = e.target.closest('button'); if (!b) return;
+  var id = b.getAttribute('data-src'), i = src.indexOf(id);
+  if (!id) src = []; else if (i >= 0) src.splice(i, 1); else src.push(id);
+  try { localStorage.setItem('vodos_src', JSON.stringify(src)); } catch (err) {}
+  chanKey = ''; showChans(); showDays();
+});
+function chanNames() {
+  var list = (lastS && lastS.channels) || [];
+  return src.map(function (id) { var c = list.filter(function (x) { return x.id === id; })[0]; return c ? c.name : id; });
+}
+
 var lastS = null;
 function showDays() {
   Array.prototype.forEach.call($('seg').children, function (b) { b.setAttribute('aria-checked', String(+b.getAttribute('data-days') === days)); });
   var lim = lastS && lastS.settings ? lastS.settings.deviceGB + 'GB' : 'הנפח המירבי';
-  $('hint').textContent = days
-    ? 'רק סרטונים שעלו ' + (days === 1 ? 'ב-24 השעות האחרונות' : days === 7 ? 'בשבוע האחרון' : 'ב-' + days + ' הימים האחרונים') + ' (עד ' + lim + '). כל סרטון אחר יימחק מהנגן — חוץ ממה שסימנתם "אהבתי".'
+  var n = chanNames(), from = n.length ? ' ' + n.map(function (x, i) { return (i === 0 ? 'מ' : i === n.length - 1 ? 'ומ' : ', מ') + x; }).join(' ').replace(/ ,/g, ',') : '';
+  $('hint').textContent = days || src.length
+    ? 'רק סרטונים' + from + (days ? ' שעלו ' + (days === 1 ? 'ב-24 השעות האחרונות' : days === 7 ? 'בשבוע האחרון' : 'ב-' + days + ' הימים האחרונים') : '') + ' (עד ' + lim + '). כל סרטון אחר יימחק מהנגן — חוץ ממה שסימנתם "אהבתי".'
     : 'הסרטונים הכי חדשים שעוד לא ראיתם, עד ' + lim + '. סרטונים ישנים יותר יימחקו מהנגן — חוץ ממה שסימנתם "אהבתי".';
 }
 $('seg').addEventListener('click', function (e) {
@@ -223,10 +261,10 @@ function render(s) {
   $('dev').textContent = s.connected ? (s.device || 'מחובר') : 'לא מחובר';
   $('devSub').textContent = s.connected ? (s.storage ? s.storage + (s.free ? ' · פנוי ' + gb(s.free) : '') : 'מחובר') : 'חברו בכבל USB';
   $('last').textContent = s.last ? ago(s.last.at) : 'עוד לא היה';
-  $('lastSub').textContent = s.last ? (s.last.copied ? 'נוספו ' + s.last.copied + ' סרטונים' : 'לא היו סרטונים חדשים') + ' · ' + s.last.videos + ' בנגן' + (s.last.days ? ' · ' + daysLabel(s.last.days) : '') : '';
+  $('lastSub').textContent = s.last ? (s.last.copied ? 'נוספו ' + s.last.copied + ' סרטונים' : 'לא היו סרטונים חדשים') + ' · ' + s.last.videos + ' בנגן' + (s.last.days ? ' · ' + daysLabel(s.last.days) : '') + (s.last.src && s.last.src.length ? ' · ' + s.last.src.join(', ') : '') : '';
   $('limit').textContent = 'עד ' + s.settings.deviceGB + 'GB בנגן';
   $('settings').textContent = s.likes + ' אהבתי · ' + s.watched + ' נצפו. את הנפח משנים בהגדרות באפליקציה שבנגן';
-  showDays();
+  showChans(); showDays();
   var log = $('log'), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
   log.textContent = s.log.join('\n');
   if (atEnd) log.scrollTop = log.scrollHeight;
@@ -251,7 +289,8 @@ try {
 } catch (e) {}
 $('go').addEventListener('click', function () {
   starting = true; $('go').disabled = true; $('go').textContent = 'מתחיל…';
-  fetch('/start' + (days ? '?days=' + days : ''), { method: 'POST' }).then(poll);
+  var q = []; if (days) q.push('days=' + days); if (src.length) q.push('src=' + src.join(','));
+  fetch('/start' + (q.length ? '?' + q.join('&') : ''), { method: 'POST' }).then(poll);
   setTimeout(function () { starting = false; }, 15000);
 });
 showDays();
