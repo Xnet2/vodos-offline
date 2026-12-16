@@ -5,7 +5,7 @@
 //  האפליקציה בנגן מוחקת סרטונים שכבר לא ברשימה, כך שהנגן תמיד על הכי חדשים; "אהבתי" נשארים תמיד ולא נכללים במכסה.
 // שימוש:  node sync.mjs          (ברקע, כמו בהפעלה האוטומטית)
 //         node sync.mjs --once   (סנכרון אחד עכשיו, אם הנגן מחובר)
-import { createHash } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
 import http from 'node:http';
 import { setDefaultResultOrder } from 'node:dns';
 import * as tls from 'node:tls';
@@ -29,7 +29,37 @@ let SITE = SITES[0];
 setDefaultResultOrder('ipv4first'); // דרך נטפרי חלק מהאתרים לא עונים ב-IPv6
 // Node סומך רק על רשימת התעודות שלו. מאחורי סינון שבודק HTTPS (נטפרי) החיבור נכשל ("fetch failed"),
 // אלא אם מוסיפים גם את התעודות של Windows — שם מותקנת התעודה של הסינון
-try { if (setDefaultCACertificates && getCACertificates) setDefaultCACertificates([...new Set([...getCACertificates('default'), ...getCACertificates('system')])]); } catch {}
+let trusted = [];
+try { if (setDefaultCACertificates && getCACertificates) setDefaultCACertificates(trusted = [...new Set([...getCACertificates('default'), ...getCACertificates('system')])]); } catch {}
+
+// שגיאת תעודה (למשל UNABLE_TO_GET_ISSUER_CERT_LOCALLY): כותבים ביומן את שרשרת התעודות שהשרת — או הסינון — שלח,
+// ולכל תעודה אם מי שהנפיק אותה מותקן במחשב. כך רואים מיד אם חסרה תעודת ביניים, או תעודת השורש של הסינון.
+// פעם ב-10 דקות לכל אתר
+const certLogged = new Map();
+const isCertError = (e) => /CERT|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY/.test((e && e.cause && e.cause.code) || '');
+function logCertChain(host) {
+  if (Date.now() - (certLogged.get(host) || 0) < 600e3) return Promise.resolve();
+  certLogged.set(host, Date.now());
+  return new Promise((done) => {
+    const sock = tls.connect({ host, port: 443, servername: host, rejectUnauthorized: false, timeout: 15000 }, () => {
+      try {
+        const known = new Set();
+        for (const pem of trusted) { try { known.add(new X509Certificate(pem).subject); } catch {} }
+        const name = (n) => (String(n).match(/CN=([^\n]+)/) || String(n).match(/O=([^\n]+)/) || [, '?'])[1];
+        let c = sock.getPeerCertificate(true); const seen = new Set(), lines = [];
+        while (c && c.raw && !seen.has(c.fingerprint256)) {
+          seen.add(c.fingerprint256);
+          const x = new X509Certificate(c.raw), root = x.subject === x.issuer;
+          lines.push(`  ${name(x.subject)}  ←  ${name(x.issuer)}${root ? ' (שורש)' : ''} · המנפיק ${known.has(x.issuer) ? 'מותקן במחשב' : 'לא מותקן במחשב'}`);
+          c = c.issuerCertificate;
+        }
+        log(`התעודות ש-${host} שלח (${sock.authorizationError || 'תקינות'}):\n` + lines.join('\n'));
+      } catch (err) { log('לא הצלחתי לקרוא את התעודות:', err.message); }
+      sock.end(); done();
+    });
+    sock.on('timeout', () => sock.destroy()); sock.on('error', () => done()); sock.on('close', () => done());
+  });
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 const HOME = join(process.env.LOCALAPPDATA || here, 'VODOS-M36');
@@ -164,6 +194,7 @@ async function getText(url) {
     } catch (e) {
       // "fetch failed" לבד לא אומר כלום — הסיבה האמיתית (תעודה, DNS, חסימה) נמצאת ב-cause
       const why = e.cause ? ` (${e.cause.code || e.cause.message})` : '';
+      if (i === 3 && isCertError(e)) await logCertChain(new URL(url).hostname);
       if (i === 3) throw new Error(new URL(url).hostname + ': ' + e.message + why);
       await new Promise(r => setTimeout(r, 3000 * i));
     }
