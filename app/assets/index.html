@@ -37,13 +37,18 @@ svg{display:block}
 .slide video{position:relative;width:100%;height:100%;object-fit:cover;transition:filter .28s ease-out,transform .28s ease-out}
 .slide.landscape video{object-fit:contain}
 .shade{position:absolute;left:0;right:0;bottom:0;height:42%;background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.45));pointer-events:none}
-.info{position:absolute;right:12px;left:76px;bottom:14px;z-index:2;text-shadow:0 1px 2px rgba(0,0,0,.4)}
+.info{position:absolute;right:12px;left:76px;bottom:28px;z-index:2;text-shadow:0 1px 2px rgba(0,0,0,.4)}
 .who{display:flex;align-items:baseline;gap:6px;margin-bottom:4px}
 .who b{display:inline-block;font-size:17px;font-weight:800;cursor:pointer}
 .who time{font-size:13.5px;color:var(--muted)}
 .title{font-size:15px;line-height:1.38;white-space:pre-line;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .title b{font-weight:800}
-.title.open{display:block;-webkit-line-clamp:unset;max-height:42vh;overflow-y:auto}
+.title.open{display:block;-webkit-line-clamp:unset;max-height:42vh;overflow-y:auto;overscroll-behavior:contain}
+/* "עוד" / "פחות" — רק כשהטקסט לא נכנס בשתי שורות */
+.more{display:inline-block;margin-top:3px;padding:2px 0;font-size:14.5px;font-weight:800;color:#fff;opacity:.92;cursor:pointer}
+.more:active{opacity:.6}
+/* כשהטקסט פתוח — רקע כהה יותר מאחוריו, כדי שאפשר יהיה לקרוא אותו על כל סרטון */
+.slide.reading .shade{height:75%;background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.78) 45%)}
 /* עמודת הכפתורים בצד (כמו בטיקטוק): ערוץ, אהבתי, הורדה, שיתוף */
 .side{position:absolute;left:6px;bottom:16px;z-index:2;display:flex;flex-direction:column;align-items:center;gap:14px;width:60px}
 .avatar{position:relative;width:48px;height:48px;border-radius:50%;border:1.5px solid #fff;background:#fff;display:flex;align-items:center;justify-content:center;color:var(--ink);font-weight:800;font-size:19px;margin-bottom:8px}
@@ -486,7 +491,7 @@ function slide(v) {
     '<svg class="paused-ico" viewBox="0 0 24 24" fill="#fff"><path d="M8 5.5v13l10.5-6.5z"/></svg>' +
     '<div class="shade"></div>' +
     '<div class="info"><div class="who"><b>@' + esc(name) + '</b><time>' + ago(v.ts) + '</time></div>' +
-    (v.t ? '<p class="title">' + fmt(v.t) + '</p>' : '') + '</div>' +
+    (v.t ? '<p class="title">' + fmt(v.t) + '</p><button class="more" type="button" hidden>עוד</button>' : '') + '</div>' +
     '<div class="side">' + avatarHtml(v.s) +
       '<button class="act like" type="button" aria-pressed="' + !!liked[v.f] + '">' + HEART + '<span>אהבתי</span></button>' +
       '<button class="act dl" type="button" aria-pressed="' + !!saved[v.f] + '">' + DOWN + '<span>הורדה</span></button>' +
@@ -532,7 +537,17 @@ function slide(v) {
     el.classList.remove('loading');
     if (video !== activeVideo || page !== 'home') video.pause(); // play() שהתעכב והתחיל אחרי שכבר גללו הלאה
   });
-  if (title) title.addEventListener('click', function (e) { e.stopPropagation(); title.classList.toggle('open'); });
+  // "עוד" פותח את כל הטקסט של ההודעה (גלילה בתוכו אם הוא ארוך), "פחות" סוגר; גם הקשה על הטקסט עצמו
+  var moreBtn = el.querySelector('.more');
+  function toggleText(e) {
+    e.stopPropagation();
+    if (moreBtn.hidden && !title.classList.contains('open')) return; // הטקסט קצר — אין מה לפתוח
+    var open = title.classList.toggle('open');
+    el.classList.toggle('reading', open);
+    moreBtn.textContent = open ? 'פחות' : 'עוד';
+    if (!open) title.scrollTop = 0;
+  }
+  if (title) { title.addEventListener('click', toggleText); moreBtn.addEventListener('click', toggleText); }
   el.addEventListener('click', function () {
     if (video.paused) play(video); else { video.pause(); el.classList.add('paused'); }
   });
@@ -621,10 +636,19 @@ function release(video) {
 
 // איזה סרטון פעיל נקבע לפי מיקום הגלילה: ברגע שעוברים את חצי המסך — הקודם נעצר והחדש מתחיל.
 // פתוחים רק שני נגנים בכל רגע (הנוכחי והבא אחריו) — יותר מזה חונק את הנגן והטעינה נמרחת
+// "עוד" מופיע רק אם הטקסט באמת נחתך (בודקים אחרי שהשקופית על המסך ויש לה גודל)
+function fitMore(el) {
+  var t = el.querySelector('.title'), b = el.querySelector('.more');
+  if (!t || !b || t.classList.contains('open')) return;
+  b.hidden = !(t.scrollHeight > t.clientHeight + 2);
+}
+window.addEventListener('resize', function () { each('.slide', fitMore, feed); });
+
 function setActive(i) {
   var slides = feed.children, el = slides[i];
   if (!el) return;
   cur = i;
+  fitMore(el); // אם השקופית נוצרה כשהפיד היה מוסתר
   for (var j = 0; j < slides.length; j++) {
     var v = slides[j].querySelector('video');
     if (!v || j === i) continue;
@@ -653,7 +677,7 @@ feed.addEventListener('scroll', onScroll, { passive: true });
 
 function more() {
   var end = Math.min(list.length, shown + PAGE);
-  for (; shown < end; shown++) feed.appendChild(slide(list[shown]));
+  for (; shown < end; shown++) { var sl = feed.appendChild(slide(list[shown])); fitMore(sl); }
   if (shown >= list.length && list.length && !feed.querySelector('.endslide')) {
     var e = document.createElement('div'); e.className = 'endslide';
     e.innerHTML = filter ? '<h2>זהו</h2>' + esc(filter.label)
